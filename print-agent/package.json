@@ -1,9 +1,12 @@
 {
   "name": "kvadrat-print-agent",
   "version": "1.0.0",
-  "description": "CORS-прокси для CUPS (TSC TE310)",
+  "description": "Print-agent: HTTP → node-cups/lp (TSC TE310)",
   "main": "server.js",
   "scripts": {
     "dev": "node server.js"
+  },
+  "dependencies": {
+    "node-cups": "^1.2.3"
   }
 }

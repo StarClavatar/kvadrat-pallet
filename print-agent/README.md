@@ -1,9 +1,27 @@
-# CUPS Print Agent
+# Print Agent (node-cups)
 
-CORS-прокси на чистом Node.js для печати из PWA на CUPS `https://ts4:631`.
+Простой HTTP-сервис на машине с CUPS. PWA шлёт сырой TSPL, агент печатает через `lp`.
 
 ```bash
-node print-agent/server.js
+cd print-agent
+npm install
+npm run dev
+# → http://0.0.0.0:3131
 ```
 
-По умолчанию порт `3131`. В настройках страницы «Печать DataMatrix» укажи CUPS URL: `http://<ip-хоста>:3131`.
+## API
+
+| Метод | Путь | Что делает |
+|-------|------|------------|
+| `GET` | `/health?printer=TSC_TE310` | принтер есть в `lpstat`? |
+| `POST` | `/print` | тело = raw TSPL, заголовок `X-Printer-Name` |
+
+## В PWA
+
+Поле CUPS / agent URL: `http://ts4:3131`  
+(агент должен крутиться **на ts4**, где виден принтер в `lpstat -p`)
+
+## Env
+
+- `PORT` — порт (по умолчанию `3131`)
+- `PRINTER` — имя принтера по умолчанию (`TSC_TE310`)

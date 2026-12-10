@@ -1,17 +1,43 @@
 import { writeBarcode } from "zxing-wasm";
 
 /**
- * Сырой КМ → формат GS1 с скобками для zxing `options: "gs1"`.
+ * Извлекает GTIN из сырого кода маркировки Честного ЗНАКа.
+ * В КМ вида `010467010522068721...`:
+ * - после `01` идут 14 цифр GTIN-14 (`04670105220687`);
+ * - если в начале стоит ведущий `0` (после `010`), возвращается 13-значный EAN-13 (`4670105220687`).
+ */
+export function extractGtinFromMarkingCode(raw: string): string | null {
+  let s = raw.replace(/<GS>/gi, "\x1d").trim();
+  while (s.length && (s.charCodeAt(0) === 0xe8 || s.charCodeAt(0) === 0x1d)) {
+    s = s.slice(1);
+  }
+  if (!s.startsWith("01") || s.length < 16) return null;
+  const gtin14 = s.slice(2, 16);
+  if (!/^\d{14}$/.test(gtin14)) return null;
+  return gtin14.startsWith("0") ? gtin14.slice(1) : gtin14;
+}
+
+/**
+ * Проверка контрольной цифры стандартного штрихкода EAN-13.
+ */
+export function isValidEan13(code: string): boolean {
+  if (!/^\d{13}$/.test(code)) return false;
+  let sum = 0;
+  for (let i = 0; i < 12; i++) {
+    const digit = code.charCodeAt(i) - 48;
+    sum += i % 2 === 0 ? digit : digit * 3;
+  }
+  const check = (10 - (sum % 10)) % 10;
+  return check === code.charCodeAt(12) - 48;
+}
+
+/**
+ * Сырой КМ → формат GS1 со скобками для zxing `options: "gs1"`.
  * Именно так в DataMatrix попадает лидирующий FNC1 (символика ]d2).
- *
- * Пример:
- *   01046…215HsH…\x1d93+mWh
- *   → (01)046…(21)5HsH…(93)+mWh
  */
 export function toGs1Parenthetical(raw: string): string {
   let s = raw.replace(/<GS>/gi, "\x1d").trim();
 
-  // Сканер мог отдать FNC1 (0xE8) или лишний GS в начале — убираем
   while (s.length && (s.charCodeAt(0) === 0xe8 || s.charCodeAt(0) === 0x1d)) {
     s = s.slice(1);
   }
@@ -37,13 +63,18 @@ export function toGs1Parenthetical(raw: string): string {
 
   if (gsAt !== -1) {
     serial = rest.slice(0, gsAt);
-    tail = rest.slice(gsAt + 1); // после первого GS: 91… / 92… / 93…
+    tail = rest.slice(gsAt + 1);
   } else {
-    // GS нет — серийник до крипто-AI 91/92/93
-    const m = rest.match(/^(.*?)((?:91|92|93)[\s\S]*)$/);
-    if (m && m[1].length > 0) {
-      serial = m[1];
-      tail = m[2];
+    // Сканер иногда отдаёт хвост как «(93....» без закрывающей скобки.
+    // Скобка тогда не часть серии, а разделитель перед AI 91/92/93.
+    const withParen = rest.match(/^(.*?)\((9[123])([\s\S]*)$/);
+    const plain = rest.match(/^(.*?)((?:91|92|93)[\s\S]*)$/);
+    if (withParen && withParen[1].length > 0) {
+      serial = withParen[1];
+      tail = `${withParen[2]}${withParen[3]}`;
+    } else if (plain && plain[1].length > 0) {
+      serial = plain[1];
+      tail = plain[2];
     } else {
       serial = rest;
       tail = "";
@@ -55,7 +86,6 @@ export function toGs1Parenthetical(raw: string): string {
   }
   parts.push(`(21)${serial}`);
 
-  // Хвост: AI, разделённые GS (или один AI без разделителей)
   let t = tail;
   while (t.length) {
     if (t.charCodeAt(0) === 0x1d) {
@@ -79,43 +109,147 @@ export interface TsplLabelOptions {
   widthMm?: number;
   /** Высота этикетки в мм (по умолчанию 40) */
   heightMm?: number;
-  /** Разрешение принтера в DPI (у TSC TE310 = 300) */
+  /** Разрешение принтера в DPI (по умолчанию 300) */
   dpi?: number;
-  /** Зазор между этикетками в мм (по умолчанию 2) */
+  /** Расстояние между этикетками на ленте (GAP) в мм (по умолчанию 2) */
   gapMm?: number;
+  /** Высота области печати (по умолчанию 20 мм); ширина считается автоматически */
+  printHeightMm?: number;
+  /** Расстояние между DataMatrix и линейным штрихкодом в мм (по умолчанию 3) */
+  betweenCodesMm?: number;
   /** Количество копий (по умолчанию 1) */
   copies?: number;
-  /** Смещение по горизонтали (X) в мм (+ вправо, - влево) */
-  offsetXmm?: number;
-  /** Смещение по вертикали (Y) в мм (+ вниз, - вверх) */
-  offsetYmm?: number;
-  /** Направление печати: 0 — прямое (по умолчанию), 1 — поворот 180° */
-  direction?: 0 | 1;
-  /** Отступ кода от краёв этикетки в мм (по умолчанию 2) — если code* не заданы */
+  /** Минимальный отступ от краёв этикетки в мм (по умолчанию 1.5) */
   marginMm?: number;
-  /**
-   * Желаемая ширина кода в мм (DataMatrix — квадрат: берётся min(codeWidthMm, codeHeightMm)).
-   * Если не задано — код растягивается почти на всю этикетку (минус marginMm).
-   */
-  codeWidthMm?: number;
-  /** Желаемая высота кода в мм (см. codeWidthMm) */
-  codeHeightMm?: number;
 }
 
 export interface GeneratedTsplResult {
   /** Бинарный буфер готовых TSPL команд для отправки в принтер */
   data: Uint8Array;
-  /** Сгенерированный векторный SVG для предпросмотра на экране */
+  /** Сгенерированный векторный SVG всей этикетки для предпросмотра на экране */
   svg: string;
   /** Размер матрицы модулей DataMatrix (например, 24x24) */
   matrixSize: { width: number; height: number };
-  /** Физический размер кода на этикетке в мм */
+  /** Фактическая высота/сторона DataMatrix на этикетке в мм */
   codeSizeMm: number;
+  /** Автоматически рассчитанная общая ширина печати (оба кода + зазор между ними) в мм */
+  totalPrintWidthMm: number;
+  /** Извлечённый GTIN / EAN-13 (например, 4670105220687) */
+  gtin: string | null;
+  /** Был ли размещён линейный штрихкод справа */
+  gtinPrinted: boolean;
+  /** Предупреждение по макету, если этикетка слишком узкая или высота упёрлась в ширину ленты */
+  layoutWarning?: string;
+}
+
+function extractPathD(svg: string): string {
+  const m = svg.match(/<path[^>]*\bd="([^"]+)"/i);
+  return m ? m[1] : "";
 }
 
 /**
- * TSPL BITMAP (TSPL II): бит 0 = чёрная точка, бит 1 = белая бумага.
- * Буфер инициализируется 0xFF (белый), чёрные модули сбрасывают бит в 0.
+ * Максимальная высота печати (мм), при которой и квадратный DataMatrix,
+ * и пропорциональный штрихкод EAN-13 помещаются рядом по ширине и высоте этикетки без сжатия.
+ */
+export function computeMaxProportionalHeightMm(params: {
+  labelWidthMm: number;
+  labelHeightMm: number;
+  betweenCodesMm: number;
+  dpi?: number;
+  marginMm?: number;
+}): number {
+  const {
+    labelWidthMm,
+    labelHeightMm,
+    betweenCodesMm,
+    dpi = 300,
+    marginMm = 1.5,
+  } = params;
+
+  const dotsPerMm = dpi / 25.4;
+  const availW = Math.max(16, Math.round((labelWidthMm - marginMm * 2) * dotsPerMm));
+  const availH = Math.max(16, Math.round((labelHeightMm - marginMm * 2) * dotsPerMm));
+  const gapDots = Math.max(0, Math.round(betweenCodesMm * dotsPerMm));
+  const eanModules = 104;
+  const minNarrow = labelWidthMm >= 38 && dpi >= 280 ? 2 : 1;
+
+  // Чтобы EAN-13 никогда не сжимался уже квадрата DataMatrix: W_ean >= 0.9 * W_dm
+  let bestDmDots = 0;
+  for (let narrow = 8; narrow >= minNarrow; narrow--) {
+    const eanW = eanModules * narrow;
+    const maxDmByWidth = availW - gapDots - eanW;
+    const maxDmByProportion = Math.floor(eanW / 0.9);
+    const candidateDm = Math.min(availH, maxDmByWidth, maxDmByProportion);
+    if (candidateDm >= Math.round(9 * dotsPerMm) && candidateDm > bestDmDots) {
+      bestDmDots = candidateDm;
+    }
+  }
+
+  if (bestDmDots === 0) {
+    // Если лента узкая и помещается только один DataMatrix
+    return Math.max(8, Math.floor(Math.min(availW, availH) / dotsPerMm));
+  }
+
+  return Math.max(8, Math.floor(bestDmDots / dotsPerMm));
+}
+
+/**
+ * Рассчитывает автоматическую ширину печати (в мм) по заданным размерам этикетки,
+ * высоте печати и расстоянию между кодами — без горизонтального сжатия штрихкода.
+ */
+export function estimateAutoPrintWidthMm(params: {
+  labelWidthMm: number;
+  labelHeightMm: number;
+  printHeightMm: number;
+  betweenCodesMm: number;
+  dpi?: number;
+  marginMm?: number;
+}): number {
+  const {
+    labelWidthMm,
+    labelHeightMm,
+    printHeightMm,
+    betweenCodesMm,
+    dpi = 300,
+    marginMm = 1.5,
+  } = params;
+
+  const dotsPerMm = dpi / 25.4;
+  const availW = Math.max(16, Math.round((labelWidthMm - marginMm * 2) * dotsPerMm));
+  const availH = Math.max(16, Math.round((labelHeightMm - marginMm * 2) * dotsPerMm));
+  const gapDots = Math.max(0, Math.round(betweenCodesMm * dotsPerMm));
+  const eanModules = 104;
+  const minNarrow = labelWidthMm >= 38 && dpi >= 280 ? 2 : 1;
+
+  const maxPropH = computeMaxProportionalHeightMm(params);
+  const effectiveHeightMm = Math.min(printHeightMm, maxPropH);
+  const dmDots = Math.min(
+    availH,
+    availW,
+    Math.max(24, Math.round(effectiveHeightMm * dotsPerMm))
+  );
+
+  const maxFitNarrow = Math.min(
+    8,
+    Math.floor((availW - dmDots - gapDots) / eanModules)
+  );
+  if (maxFitNarrow < minNarrow || eanModules * maxFitNarrow < Math.floor(dmDots * 0.85)) {
+    return Number((dmDots / dotsPerMm).toFixed(1));
+  }
+
+  const idealNarrow = Math.min(
+    8,
+    Math.max(minNarrow, Math.round((dmDots * 1.32) / eanModules))
+  );
+  const narrow = Math.min(maxFitNarrow, idealNarrow);
+  const totalDots = dmDots + gapDots + eanModules * narrow;
+  return Number((totalDots / dotsPerMm).toFixed(1));
+}
+
+/**
+ * Генерирует TSPL-буфер и точное пропорциональное SVG-превью без вложенных <svg> и без искажения шрифта:
+ * - слева квадрат GS1 DataMatrix;
+ * - через `betweenCodesMm` справа — штрихкод EAN-13 с цифрами под полосками без приплюснутости/сжатия.
  */
 export async function generateDatamatrixTspl(
   rawCode: string,
@@ -126,16 +260,15 @@ export async function generateDatamatrixTspl(
     heightMm = 40,
     dpi = 300,
     gapMm = 2,
+    printHeightMm = 20,
+    betweenCodesMm = 3,
     copies = 1,
-    offsetXmm = 0,
-    offsetYmm = 0,
-    direction = 0,
-    marginMm = 2,
-    codeWidthMm,
-    codeHeightMm,
+    marginMm = 1.5,
   } = options;
 
   const gs1Input = toGs1Parenthetical(rawCode);
+  const gtin = extractGtinFromMarkingCode(rawCode);
+
   const zxingResult = await writeBarcode(gs1Input, {
     format: "DataMatrix",
     forceSquareDataMatrix: true,
@@ -146,38 +279,164 @@ export async function generateDatamatrixTspl(
     throw new Error(`Ошибка ZXing GS1 DataMatrix: ${zxingResult.error}`);
   }
 
-  const { symbol, svg } = zxingResult;
+  const { symbol } = zxingResult;
   if (!symbol || !symbol.width || !symbol.height || !symbol.data) {
     throw new Error("ZXing не вернул данные матрицы DataMatrix");
   }
 
   const dotsPerMm = dpi / 25.4;
-  const labelWidthDots = Math.round(widthMm * dotsPerMm);
-  const labelHeightDots = Math.round(heightMm * dotsPerMm);
+  const labelWidthDots = Math.max(40, Math.round(widthMm * dotsPerMm));
+  const labelHeightDots = Math.max(40, Math.round(heightMm * dotsPerMm));
+  const marginDots = Math.round(marginMm * dotsPerMm);
 
-  // Максимум, который физически влезает в этикетку
-  const fitMaxMm = Math.min(widthMm, heightMm) - marginMm * 2;
+  const availWidthDots = Math.max(16, labelWidthDots - marginDots * 2);
+  const availHeightDots = Math.max(16, labelHeightDots - marginDots * 2);
+  const requestedHeightDots = Math.min(
+    availHeightDots,
+    Math.max(symbol.width, Math.round(printHeightMm * dotsPerMm))
+  );
 
-  // Явный размер кода (квадрат) или «почти на всю этикетку»
-  let targetSideMm = fitMaxMm;
-  if (codeWidthMm != null || codeHeightMm != null) {
-    const w = codeWidthMm ?? codeHeightMm ?? fitMaxMm;
-    const h = codeHeightMm ?? codeWidthMm ?? fitMaxMm;
-    targetSideMm = Math.min(w, h, fitMaxMm);
+  const useEan13 = Boolean(gtin && isValidEan13(gtin));
+  // EAN-13: 9 модулей вынос первой цифры влево + 95 модулей полосок = 104 модуля
+  const leftDigitModules = useEan13 ? 9 : 0;
+  const barModules = useEan13 ? 95 : 123;
+  const totalLinearModules = leftDigitModules + barModules;
+  const gapBetweenDots = Math.max(0, Math.round(betweenCodesMm * dotsPerMm));
+  const minNarrow = widthMm >= 38 && dpi >= 280 ? 2 : 1;
+
+  let scale = 1;
+  let narrowDots = 2;
+  let gtinPrinted = false;
+  let layoutWarning: string | undefined;
+
+  const maxScaleSingle = Math.max(
+    1,
+    Math.floor(Math.min(availWidthDots, availHeightDots) / symbol.width)
+  );
+  const desiredScale = Math.max(
+    1,
+    Math.min(maxScaleSingle, Math.round(requestedHeightDots / symbol.width))
+  );
+
+  if (gtin) {
+    // Ищем лучшую пару (dmScale, narrow), где:
+    // 1) оба кода помещаются в ширину и высоту этикетки;
+    // 2) штрихкод EAN-13 НЕ сжимается уже квадрата DataMatrix (eanWidth >= 0.88 * dmWidth);
+    // 3) размер максимально близок к запрошенной printHeightMm (но не больше неё).
+    let bestPair: { s: number; n: number } | null = null;
+    let maxPossiblePair: { s: number; n: number } | null = null;
+
+    const minDualScale = Math.max(
+      1,
+      Math.floor(Math.round(9 * dotsPerMm) / symbol.width)
+    );
+
+    for (let s = maxScaleSingle; s >= minDualScale; s--) {
+      const dmW = symbol.width * s;
+      const room = availWidthDots - dmW - gapBetweenDots;
+      const maxFitN = Math.min(8, Math.floor(room / totalLinearModules));
+      if (maxFitN < minNarrow) continue;
+
+      const idealN = Math.min(
+        8,
+        Math.max(minNarrow, Math.round((dmW * 1.32) / totalLinearModules))
+      );
+      const chosenN = Math.min(maxFitN, idealN);
+      const eanW = totalLinearModules * chosenN;
+
+      // Защита от горизонтального сплющивания штрихкода
+      if (eanW < Math.floor(dmW * 0.88)) continue;
+
+      if (!maxPossiblePair) {
+        maxPossiblePair = { s, n: chosenN };
+      }
+      if (s <= desiredScale) {
+        bestPair = { s, n: chosenN };
+        break;
+      }
+    }
+
+    if (bestPair) {
+      scale = bestPair.s;
+      narrowDots = bestPair.n;
+      gtinPrinted = true;
+    } else if (maxPossiblePair) {
+      // Пользователь выставил высоту больше, чем физически влезает по ширине двух кодов —
+      // фиксируем на максимальном пропорциональном размере без сплющивания штрихкода
+      scale = maxPossiblePair.s;
+      narrowDots = maxPossiblePair.n;
+      gtinPrinted = true;
+      const cappedMm = Math.round((symbol.width * scale) / dotsPerMm);
+      if (printHeightMm > cappedMm + 1) {
+        layoutWarning = `Для ширины ${widthMm} мм максимальная высота двух кодов без сжатия — ${cappedMm} мм`;
+      }
+    } else {
+      // На эту ширину второй код физически не влезает вообще — печатаем только DataMatrix
+      scale = desiredScale;
+      gtinPrinted = false;
+      layoutWarning = `На ленту ${widthMm}×${heightMm} мм второй штрихкод не помещается — уменьшите отступ или увеличьте ширину этикетки`;
+    }
+  } else {
+    scale = desiredScale;
   }
-
-  const maxCodeDots = Math.max(1, Math.floor(targetSideMm * dotsPerMm));
-  const scale = Math.max(1, Math.floor(maxCodeDots / symbol.width));
 
   const codeWidthDots = symbol.width * scale;
   const codeHeightDots = symbol.height * scale;
   const widthBytes = Math.ceil(codeWidthDots / 8);
-  const paddedWidthDots = widthBytes * 8;
 
-  const basePosX = Math.floor((labelWidthDots - paddedWidthDots) / 2);
-  const basePosY = Math.floor((labelHeightDots - codeHeightDots) / 2);
-  const posX = Math.max(0, basePosX + Math.round(offsetXmm * dotsPerMm));
-  const posY = Math.max(0, basePosY + Math.round(offsetYmm * dotsPerMm));
+  let dmPosX: number;
+  const dmPosY = Math.max(0, Math.floor((labelHeightDots - codeHeightDots) / 2));
+
+  let barcodeCommand = "";
+  let linearVisualLeftDots = 0;
+  let linearVisualWidthDots = 0;
+  let barStartX = 0;
+  let barHeightDots = 0;
+  let linearTotalHeightDots = 0;
+  let linearPosY = 0;
+  let totalGroupWidthDots = codeWidthDots;
+
+  if (gtinPrinted && gtin) {
+    linearVisualWidthDots = totalLinearModules * narrowDots;
+    totalGroupWidthDots = codeWidthDots + gapBetweenDots + linearVisualWidthDots;
+    const groupStartX = Math.floor((labelWidthDots - totalGroupWidthDots) / 2);
+
+    dmPosX = Math.max(0, groupStartX);
+    linearVisualLeftDots = dmPosX + codeWidthDots + gapBetweenDots;
+    barStartX = linearVisualLeftDots + leftDigitModules * narrowDots;
+
+    // Высота цифр под полосками в TSPL ~ 2.4 мм.
+    // Ограничиваем высоту EAN-13 пропорционально его ширине (не выше 0.85 от ширины),
+    // чтобы штрихкод никогда не вытягивался в узкий вертикальный забор.
+    const textHeightDots = Math.round(2.4 * dotsPerMm);
+    const maxProportionalLinearHeight = Math.round(linearVisualWidthDots * 0.85);
+    const targetLinearHeight = Math.min(
+      availHeightDots,
+      codeHeightDots,
+      maxProportionalLinearHeight
+    );
+    barHeightDots = Math.max(
+      Math.round(6.5 * dotsPerMm),
+      targetLinearHeight - textHeightDots
+    );
+    linearTotalHeightDots = barHeightDots + textHeightDots;
+    linearPosY = Math.max(
+      0,
+      Math.floor((labelHeightDots - linearTotalHeightDots) / 2)
+    );
+
+    if (useEan13) {
+      barcodeCommand = `BARCODE ${barStartX},${linearPosY},"EAN13",${barHeightDots},2,0,${narrowDots},${narrowDots},"${gtin.slice(
+        0,
+        12
+      )}"\r\n`;
+    } else {
+      barcodeCommand = `BARCODE ${barStartX},${linearPosY},"128",${barHeightDots},2,0,${narrowDots},${narrowDots},"${gtin}"\r\n`;
+    }
+  } else {
+    const paddedWidthDots = widthBytes * 8;
+    dmPosX = Math.max(0, Math.floor((labelWidthDots - paddedWidthDots) / 2));
+  }
 
   const bitmapLength = widthBytes * codeHeightDots;
   const bitmapBuffer = new Uint8Array(bitmapLength).fill(0xff);
@@ -203,11 +462,11 @@ export async function generateDatamatrixTspl(
   const headerText =
     `SIZE ${widthMm} mm, ${heightMm} mm\r\n` +
     `GAP ${gapMm} mm, 0 mm\r\n` +
-    `DIRECTION ${direction}\r\n` +
+    `DIRECTION 0\r\n` +
     `CLS\r\n` +
-    `BITMAP ${posX},${posY},${widthBytes},${codeHeightDots},0,`;
+    `BITMAP ${dmPosX},${dmPosY},${widthBytes},${codeHeightDots},0,`;
 
-  const footerText = `\r\nPRINT ${copies},1\r\n`;
+  const footerText = `\r\n${barcodeCommand}PRINT ${copies},1\r\n`;
 
   const encoder = new TextEncoder();
   const headerBytes = encoder.encode(headerText);
@@ -220,10 +479,108 @@ export async function generateDatamatrixTspl(
   fullPayload.set(bitmapBuffer, headerBytes.length);
   fullPayload.set(footerBytes, headerBytes.length + bitmapBuffer.length);
 
+  // Точное векторное SVG-превью в миллиметрах БЕЗ вложенных <svg> и БЕЗ preserveAspectRatio="none" на тексте
+  const dmPathD = extractPathD(zxingResult.svg);
+  const dmXmm = dmPosX / dotsPerMm;
+  const dmYmm = dmPosY / dotsPerMm;
+  const dmModMm = scale / dotsPerMm;
+
+  const dmGroupSvg = `<g transform="translate(${dmXmm.toFixed(3)},${dmYmm.toFixed(
+    3
+  )}) scale(${dmModMm.toFixed(4)})" fill="#000000"><path d="${dmPathD}"/></g>`;
+
+  let linearGroupSvg = "";
+  if (gtinPrinted && gtin) {
+    const linearBarcode = await writeBarcode(gtin, {
+      format: useEan13 ? "EAN-13" : "Code128",
+      withHRT: false,
+    });
+    const barPathD = !linearBarcode.error ? extractPathD(linearBarcode.svg) : "";
+
+    if (barPathD) {
+      const modMm = narrowDots / dotsPerMm;
+      const barStartMm = barStartX / dotsPerMm;
+      const linTopMm = linearPosY / dotsPerMm;
+      const barHmm = barHeightDots / dotsPerMm;
+
+      if (useEan13) {
+        // В Zint EAN-13 штрихи начинаются с x=11, высота опорных штрихов = 55, обычных = 50
+        const guardHmm = Math.min(
+          (linearTotalHeightDots / dotsPerMm),
+          barHmm * 1.09
+        );
+        const pathScaleY = guardHmm / 55;
+        const pathTranslateX = barStartMm - 11 * modMm;
+        const fontSizeMm = Math.min(2.6, Math.max(1.35, modMm * 9.4));
+        const textBaselineY = linTopMm + barHmm + fontSizeMm * 0.88;
+
+        const firstDigit = gtin[0];
+        const leftSix = gtin.slice(1, 7);
+        const rightSix = gtin.slice(7, 13);
+
+        const xFirst = barStartMm - 4.5 * modMm;
+        const xLeftSix = barStartMm + 24 * modMm;
+        const xRightSix = barStartMm + 71 * modMm;
+
+        linearGroupSvg =
+          `<g fill="#000000">` +
+          `<g transform="translate(${pathTranslateX.toFixed(3)},${linTopMm.toFixed(
+            3
+          )}) scale(${modMm.toFixed(4)},${pathScaleY.toFixed(4)})"><path d="${barPathD}"/></g>` +
+          `<text x="${xFirst.toFixed(2)}" y="${textBaselineY.toFixed(
+            2
+          )}" text-anchor="middle" font-family="ui-monospace, monospace" font-weight="700" font-size="${fontSizeMm.toFixed(
+            2
+          )}">${firstDigit}</text>` +
+          `<text x="${xLeftSix.toFixed(2)}" y="${textBaselineY.toFixed(
+            2
+          )}" text-anchor="middle" font-family="ui-monospace, monospace" font-weight="700" font-size="${fontSizeMm.toFixed(
+            2
+          )}">${leftSix}</text>` +
+          `<text x="${xRightSix.toFixed(2)}" y="${textBaselineY.toFixed(
+            2
+          )}" text-anchor="middle" font-family="ui-monospace, monospace" font-weight="700" font-size="${fontSizeMm.toFixed(
+            2
+          )}">${rightSix}</text>` +
+          `</g>`;
+      } else {
+        // Code 128: штрихи начинаются с x=10, высота = 50
+        const pathScaleY = barHmm / 50;
+        const pathTranslateX = barStartMm - 10 * modMm;
+        const fontSizeMm = Math.min(2.4, Math.max(1.3, modMm * 8.5));
+        const textBaselineY = linTopMm + barHmm + fontSizeMm * 0.92;
+        const centerX = (linearVisualLeftDots + linearVisualWidthDots / 2) / dotsPerMm;
+
+        linearGroupSvg =
+          `<g fill="#000000">` +
+          `<g transform="translate(${pathTranslateX.toFixed(3)},${linTopMm.toFixed(
+            3
+          )}) scale(${modMm.toFixed(4)},${pathScaleY.toFixed(4)})"><path d="${barPathD}"/></g>` +
+          `<text x="${centerX.toFixed(2)}" y="${textBaselineY.toFixed(
+            2
+          )}" text-anchor="middle" font-family="ui-monospace, monospace" font-weight="700" font-size="${fontSizeMm.toFixed(
+            2
+          )}">${gtin}</text>` +
+          `</g>`;
+      }
+    }
+  }
+
+  const compositeSvg =
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${widthMm} ${heightMm}" width="100%" height="100%">` +
+    `<rect x="0" y="0" width="${widthMm}" height="${heightMm}" fill="#ffffff"/>` +
+    dmGroupSvg +
+    linearGroupSvg +
+    `</svg>`;
+
   return {
     data: fullPayload,
-    svg,
+    svg: compositeSvg,
     matrixSize: { width: symbol.width, height: symbol.height },
     codeSizeMm: Number((codeWidthDots / dotsPerMm).toFixed(1)),
+    totalPrintWidthMm: Number((totalGroupWidthDots / dotsPerMm).toFixed(1)),
+    gtin,
+    gtinPrinted,
+    layoutWarning,
   };
 }

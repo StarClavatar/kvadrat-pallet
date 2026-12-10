@@ -40,6 +40,7 @@ export default defineConfig(({ mode }) => {
     workbox: {
       clientsClaim: true,
       skipWaiting: false,
+      navigateFallbackDenylist: [/^\/cups(\/|$)/],
     },
     injectRegister: "auto",
     devOptions: {
@@ -56,10 +57,13 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       proxy: {
+        // Dev: /cups → прямой IPP в CUPS на 1c-markbad:631 (без Node print-agent)
         "/cups": {
-          target: env.VITE_CUPS_URL || "https://ts4:631",
+          target: env.VITE_CUPS_PROXY_TARGET || "http://1c-markbad:631",
           changeOrigin: true,
-          secure: false,
+          headers: {
+            Host: env.VITE_CUPS_PROXY_HOST || "1c-markbad:631",
+          },
           rewrite: (path) => path.replace(/^\/cups/, ""),
         },
       },
