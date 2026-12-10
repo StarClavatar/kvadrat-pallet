@@ -32,8 +32,16 @@ export function isValidEan13(code: string): boolean {
 }
 
 /**
- * Сырой КМ → формат GS1 со скобками для zxing `options: "gs1"`.
- * Именно так в DataMatrix попадает лидирующий FNC1 (символика ]d2).
+ * Код маркировки Честного знака для DataMatrix ]d2.
+ *
+ * Регламент ЦРПТ:
+ *   FNC1 + 01 и GTIN (ровно 14 цифр) + 21 и серия переменной длины
+ *   + GS + код проверки.
+ * Код проверки: 93 и 4 символа, либо 91 и 4 символа,
+ * либо 91 (4) + GS + 92 (44 или 88 символов).
+ * Скобки входят в алфавит серии. Единственный разделитель полей — GS, символ 29.
+ * В текстовой копии GS пропадает, хвост тогда отделяется по этой фиксированной длине.
+ * Экранирование скобок нужно только строке для ZXing: в матрице остаётся сам символ.
  */
 export function toGs1Parenthetical(raw: string): string {
   let s = raw.replace(/<GS>/gi, "\x1d").trim();
@@ -46,62 +54,60 @@ export function toGs1Parenthetical(raw: string): string {
     throw new Error("КМ должен начинаться с AI 01 + GTIN (14 цифр)");
   }
 
-  const parts: string[] = [];
-  parts.push(`(01)${s.slice(2, 16)}`);
-  let i = 16;
-
-  if (s.slice(i, i + 2) !== "21") {
+  const gtin = s.slice(2, 16);
+  if (!/^\d{14}$/.test(gtin)) {
+    throw new Error("КМ должен начинаться с AI 01 + GTIN (14 цифр)");
+  }
+  if (s.slice(16, 18) !== "21") {
     throw new Error("После GTIN ожидается AI 21 (серийный номер)");
   }
-  i += 2;
 
-  const rest = s.slice(i);
-  const gsAt = rest.indexOf("\x1d");
-
-  let serial: string;
-  let tail: string;
-
-  if (gsAt !== -1) {
-    serial = rest.slice(0, gsAt);
-    tail = rest.slice(gsAt + 1);
-  } else {
-    // Сканер иногда отдаёт хвост как «(93....» без закрывающей скобки.
-    // Скобка тогда не часть серии, а разделитель перед AI 91/92/93.
-    const withParen = rest.match(/^(.*?)\((9[123])([\s\S]*)$/);
-    const plain = rest.match(/^(.*?)((?:91|92|93)[\s\S]*)$/);
-    if (withParen && withParen[1].length > 0) {
-      serial = withParen[1];
-      tail = `${withParen[2]}${withParen[3]}`;
-    } else if (plain && plain[1].length > 0) {
-      serial = plain[1];
-      tail = plain[2];
-    } else {
-      serial = rest;
-      tail = "";
-    }
-  }
-
+  const { serial, tail } = splitSerialAndCrypto(s.slice(18));
   if (!serial) {
     throw new Error("Пустой серийный номер (AI 21)");
   }
-  parts.push(`(21)${serial}`);
 
-  let t = tail;
-  while (t.length) {
-    if (t.charCodeAt(0) === 0x1d) {
-      t = t.slice(1);
+  const parts = [`(01)${gtin}`, `(21)${escapeGs1Value(serial)}`];
+  let rest = tail;
+  while (rest.length) {
+    if (rest.charCodeAt(0) === 0x1d) {
+      rest = rest.slice(1);
       continue;
     }
-    const ai = t.slice(0, 2);
-    if (!/^\d{2}$/.test(ai)) break;
-    t = t.slice(2);
-    const nextGs = t.indexOf("\x1d");
-    const value = nextGs === -1 ? t : t.slice(0, nextGs);
-    parts.push(`(${ai})${value}`);
-    t = nextGs === -1 ? "" : t.slice(nextGs + 1);
+    const ai = rest.slice(0, 2);
+    if (!/^(91|92|93)$/.test(ai)) break;
+    const valueLength = ai === "92" ? (rest.length - 2 >= 88 ? 88 : 44) : 4;
+    parts.push(`(${ai})${escapeGs1Value(rest.slice(2, 2 + valueLength))}`);
+    rest = rest.slice(2 + valueLength);
   }
 
   return parts.join("");
+}
+
+function splitSerialAndCrypto(rest: string): { serial: string; tail: string } {
+  const gsAt = rest.indexOf("\x1d");
+  if (gsAt !== -1) {
+    return { serial: rest.slice(0, gsAt), tail: rest.slice(gsAt + 1) };
+  }
+
+  const tailLength = cryptoTailLength(rest);
+  if (tailLength > 0 && rest.length > tailLength) {
+    return { serial: rest.slice(0, -tailLength), tail: rest.slice(-tailLength) };
+  }
+  return { serial: rest, tail: "" };
+}
+
+function cryptoTailLength(rest: string): number {
+  if (/91.{4}92.{88}$/.test(rest)) return 96;
+  if (/91.{4}92.{44}$/.test(rest)) return 52;
+  if (/92.{88}$/.test(rest)) return 90;
+  if (/92.{44}$/.test(rest)) return 46;
+  if (/(91|93).{4}$/.test(rest)) return 6;
+  return 0;
+}
+
+function escapeGs1Value(value: string): string {
+  return value.replace(/[()\\]/g, (ch) => `\\${ch}`);
 }
 
 export interface TsplLabelOptions {
